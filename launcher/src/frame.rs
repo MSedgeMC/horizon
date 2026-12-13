@@ -12,6 +12,33 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
+/// What a sidebar row says of its instance's game.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RowPhase {
+    Running,
+    Starting,
+}
+
+/// The instances whose games run: the one `client_run` names, while its game (`client`) runs.
+pub(crate) fn running_ids(client: bool, run: Option<&(String, Instant)>) -> Vec<&str> {
+    run.filter(|_| client)
+        .map(|(id, _)| id.as_str())
+        .into_iter()
+        .collect()
+}
+
+/// The state line of the row of instance `id`, from the instances whose games run and the one a
+/// start is under way for: only the row of that instance says so, whatever is selected.
+pub(crate) fn row_phase(id: &str, running: &[&str], starting: Option<&str>) -> Option<RowPhase> {
+    if running.contains(&id) {
+        Some(RowPhase::Running)
+    } else if starting == Some(id) {
+        Some(RowPhase::Starting)
+    } else {
+        None
+    }
+}
+
 /// The rail's distance from the window's edges (`m-3.5`).
 pub const MARGIN: f32 = 14.;
 
@@ -98,6 +125,9 @@ impl Rail {
 #[derive(Clone, Default)]
 pub struct RowMenu {
     pub open: Option<(String, bool)>,
+    /// Where a press outside the open menu went down and whose menu it closed, so the
+    /// row that press lands on can tell a toggle from a move to that row.
+    pub closed_at: Option<(Point<Pixels>, String)>,
     /// Where each row was drawn last, by instance id: the menu opens beside its row.
     pub rows: Rc<RefCell<HashMap<String, Bounds<Pixels>>>>,
 }
@@ -186,15 +216,15 @@ impl Launcher {
     /// A sidebar row's state line and its dot (the mockup's `statusOf`), from what the launcher
     /// knows of the instance.
     fn row_state(&self, i: &Instance) -> (Tone, String) {
-        let running =
-            self.client.is_some() && self.selected_instance().is_some_and(|s| s.id == i.id);
-        if running {
+        let running = running_ids(self.client.is_some(), self.client_run.as_ref());
+        let phase = row_phase(&i.id, &running, self.starting_instance.as_deref());
+        if phase == Some(RowPhase::Running) {
             return (Tone::Live, tr("Running").into());
         }
-        let starting = self.starting_client.is_some()
-            && self.selected_instance().is_some_and(|s| s.id == i.id);
-        if starting {
-            return (Tone::Busy, tr("Starting").into());
+        if phase == Some(RowPhase::Starting) {
+            // The step the start is on, once it said one.
+            let step = self.play_step.now().unwrap_or(tr("Starting"));
+            return (Tone::Busy, step.into());
         }
         match i.kind {
             InstanceKind::Default | InstanceKind::Own => {
@@ -326,11 +356,19 @@ impl Launcher {
                     )
                     .on_click(cx.listener(
                         move |this, event: &ClickEvent, _, cx| {
-                            if this.closed_by_this_press(event) {
-                                return;
-                            }
-                            this.row_menu.open =
-                                row_menu_after_press(this.row_menu.open.take(), &menu_id);
+                            // Consume the shared close record too, so this press cannot
+                            // swallow a later one at the same position.
+                            this.menu_closed_at = None;
+                            let press_at = match event {
+                                ClickEvent::Mouse(click) => Some(click.down.position),
+                                _ => None,
+                            };
+                            this.row_menu.open = row_menu_after_press_closed(
+                                this.row_menu.open.take(),
+                                this.row_menu.closed_at.take(),
+                                press_at,
+                                &menu_id,
+                            );
                             cx.notify();
                         },
                     )),
@@ -376,13 +414,15 @@ impl Launcher {
                             gpui::MouseButton::Right,
                             cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                                 // The open menu's mouse-down-out already closed it on this
-                                // press: reopening here would make the toggle a no-op.
-                                if this.menu_closed_at.take() == Some(event.position) {
-                                    cx.notify();
-                                    return;
-                                }
-                                this.row_menu.open =
-                                    row_menu_after_press(this.row_menu.open.take(), &right_id);
+                                // press: `closed_at` says whose it was, so this row's own
+                                // menu stays closed while another row's opens instead.
+                                this.menu_closed_at = None;
+                                this.row_menu.open = row_menu_after_press_closed(
+                                    this.row_menu.open.take(),
+                                    this.row_menu.closed_at.take(),
+                                    Some(event.position),
+                                    &right_id,
+                                );
                                 cx.notify();
                             }),
                         ),
@@ -863,9 +903,9 @@ impl Launcher {
                                 .min_w_0()
                                 .child(title),
                         )
-                        .children(
-                            right.map(|r| ui::text(12.5, FontWeight::NORMAL, ink::NOTE).child(r)),
-                        ),
+                        .children(right.map(|r| {
+                            ui::tabular(ui::text(12.5, FontWeight::NORMAL, ink::NOTE)).child(r)
+                        })),
                 )
         };
         match &self.self_update {
@@ -881,10 +921,10 @@ impl Launcher {
                     .child(
                         ui::text(12.5, FontWeight::NORMAL, ink::NOTE)
                             .mt(px(4.))
-                            .child(trf("Launcher {version}", &[("version", version)])),
+                            .child(self.launcher_ready_note(version)),
                     )
                     .child(
-                        ui::solid("update-launcher", tr("Update"), 32., 13., &t)
+                        ui::solid("update-launcher", tr("Update now"), 32., 13., &t)
                             .mt(px(10.))
                             .w_full()
                             .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -1180,8 +1220,9 @@ impl Launcher {
                 this.menu_closed_at = Some(event.position);
                 cx.notify();
             }));
-        for (i, (who, name, how)) in self.players().into_iter().enumerate() {
-            let chosen = Some(&who) == now.as_ref();
+        for (i, row) in self.players().into_iter().enumerate() {
+            let chosen = Some(&row.uuid) == now.as_ref();
+            let who = row.uuid;
             let id = SharedString::from(format!("account-pick-{i}"));
             menu = menu.child(keyboard(
                 track_hover(
@@ -1219,9 +1260,14 @@ impl Launcher {
                                 .child(
                                     ui::text(14., FontWeight::MEDIUM, ink::FULL)
                                         .truncate()
-                                        .child(name),
+                                        .child(row.name),
                                 )
-                                .child(ui::text(12., FontWeight::NORMAL, ink::FAINT).child(how)),
+                                .child(
+                                    ui::text(12., FontWeight::NORMAL, ink::FAINT)
+                                        .when(row.needs_sign_in, |d| d.text_color(ui::warn()))
+                                        .truncate()
+                                        .child(row.subtitle),
+                                ),
                         )
                         .when(chosen, |d| {
                             d.child(ui::icon("tick-02", 16., ui::color(soft)).relative())
@@ -1314,7 +1360,11 @@ impl Launcher {
             .id("row-menu")
             .occlude()
             .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
-                this.row_menu.open = None;
+                this.row_menu.closed_at = this
+                    .row_menu
+                    .open
+                    .take()
+                    .map(|(owner, _)| (event.position, owner));
                 this.menu_closed_at = Some(event.position);
                 cx.notify();
             }))
